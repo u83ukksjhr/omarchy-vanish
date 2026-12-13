@@ -74,6 +74,39 @@ mapping; leak-verdict logic; CLI exit codes and JSON shape.
 **Not covered, and stated rather than implied:** applying rules to a live kernel, and the tunnel carrying real traffic.
 Both need root and a provider.
 
+
+## Tor instead of WireGuard
+
+```sh
+omarchy-vanish --engine tor rules          # read the redirect + kill-switch ruleset
+sudo omarchy-vanish --engine tor up        # transparent: web and DNS go into Tor with no app configuration
+sudo omarchy-vanish --engine tor up --socks-only   # nothing redirected; apps must speak SOCKS
+```
+
+The Tor engine installs a different ruleset because the allowances are different in kind: no peer endpoint to reach, just
+loopback, with TCP 80/443 redirected into Tor's `TransPort` (9040) and DNS into its `DNSPort` (5353). Everything else is
+dropped, IPv6 included, and non-DNS UDP is dropped outright because Tor carries TCP and DNS — UDP has no path but the
+clear net.
+
+Requirements: `tor` installed and running (`systemctl status tor`), with `TransPort 9040`, `DNSPort 5353` and
+`SocksPort 9050` in `/etc/tor/torrc`. `doctor` tells you whether the daemon answers.
+
+## proxychains
+
+For programs that can be told about a proxy but not redesigned for one:
+
+```sh
+omarchy-vanish proxychains --write ~/.proxychains/vanish.conf   # strict chain through 127.0.0.1:9050
+omarchy-vanish proxychains --exec curl -s https://check.torproject.org/
+```
+
+The generated config uses `strict_chain` (a failing hop is fatal — no silent fallback to a direct connection) and
+`proxy_dns`, so name resolution goes through the proxy rather than telling your resolver which domains you visit.
+
+What proxychains cannot do, stated because the failure modes are silent: it only covers dynamically linked programs (a
+statically linked binary bypasses it completely), and it carries no UDP, so QUIC and anything UDP-based either fails or
+leaks unless it is disabled in the application.
+
 ## What it is not
 
 - Not a VPN: you supply the provider and the config. This makes your tunnel not leak; it does not make you anonymous.

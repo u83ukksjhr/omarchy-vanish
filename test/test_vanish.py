@@ -261,5 +261,111 @@ class CliTests(unittest.TestCase):
         self.assertIn("RemainAfterExit=yes", r.stdout)
 
 
+class TorEngineTests(unittest.TestCase):
+    def test_transparent_ruleset_redirects_web_and_dns(self):
+        from omarchy_vanish import engines
+        rs = engines.get("tor").ruleset(None, transparent=True)
+        self.assertIn("type nat hook output", rs)
+        self.assertIn("redirect to :9040", rs)
+        self.assertIn("redirect to :5353", rs)
+        self.assertIn("policy drop;", rs)
+
+    def test_socks_only_has_no_redirect_chain(self):
+        from omarchy_vanish import engines
+        rs = engines.get("tor").ruleset(None, transparent=False)
+        self.assertNotIn("type nat hook output", rs)
+        self.assertIn("policy drop;", rs)
+
+    def test_tor_blocks_ipv6_and_non_dns_udp(self):
+        from omarchy_vanish import engines
+        rs = engines.get("tor").ruleset(None)
+        self.assertIn("meta nfproto ipv6 drop", rs)
+        self.assertIn("meta l4proto udp drop", rs)
+
+    def test_start_and_stop_are_systemd_not_wg(self):
+        from omarchy_vanish import engines
+        e = engines.get("tor")
+        self.assertEqual(e.start_cmds(None), [["systemctl", "start", "tor"]])
+        self.assertEqual(e.stop_cmds(None), [["systemctl", "stop", "tor"]])
+
+    def test_unknown_engine_is_refused(self):
+        from omarchy_vanish import engines
+        with self.assertRaises(SystemExit):
+            engines.get("openvpn")
+
+
+class ProxyChainsTests(unittest.TestCase):
+    def test_config_is_a_strict_chain_through_tor_socks(self):
+        from omarchy_vanish import proxychains
+        text = proxychains.config_text()
+        self.assertIn("strict_chain", text)
+        self.assertIn("proxy_dns", text)
+        self.assertIn("socks5 127.0.0.1 9050", text)
+
+    def test_extra_hops_append_in_order(self):
+        from omarchy_vanish import proxychains
+        text = proxychains.config_text(extra_hops=[("http", "10.0.0.5", 8080)])
+        lines = [l for l in text.splitlines() if l.startswith(("socks5", "http"))]
+        self.assertEqual(lines, ["socks5 127.0.0.1 9050", "http 10.0.0.5 8080"])
+
+    def test_write_sets_mode_600(self):
+        from omarchy_vanish import proxychains
+        with tempfile.TemporaryDirectory() as t:
+            p = proxychains.write(pathlib.Path(t) / "pc.conf")
+            self.assertEqual(oct(p.stat().st_mode)[-3:], "600")
+            self.assertIn("strict_chain", p.read_text())
+
+
+class TorStateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        state.RUN_DIR = pathlib.Path(self.tmp.name) / "run"
+        state.RUN_DIR.mkdir()
+
+    def tearDown(self):
+        state.clear_state()
+        self.tmp.cleanup()
+
+    def test_tor_apply_uses_start_cmds_and_stores_engineless_state(self):
+        from omarchy_vanish import engines
+        run = FakeRunner()
+        e = engines.get("tor")
+        res = state.apply(e.ruleset(None), None, run, dns_cmds=[], start_cmds=e.start_cmds(None))
+        self.assertTrue(res["ok"], res)
+        self.assertIn("systemctl start", run.names())
+        self.assertEqual(state.read_state()["interface"], "tor")
+
+    def test_tor_start_failure_rolls_back(self):
+        from omarchy_vanish import engines
+        run = FakeRunner(fail={("systemctl", "start")})
+        e = engines.get("tor")
+        res = state.apply(e.ruleset(None), None, run, dns_cmds=[], start_cmds=e.start_cmds(None))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["stage"], "tunnel")
+        self.assertIn("restore", res["rollback"])
+
+
+class TorCliTests(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(ROOT / "omarchy-vanish")] + list(args),
+                              capture_output=True, text=True)
+
+    def test_rules_without_config_for_tor(self):
+        r = self.run_cli("--engine", "tor", "rules")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("redirect to :9040", r.stdout)
+
+    def test_tor_socks_only_flag(self):
+        r = self.run_cli("--engine", "tor", "rules", "--socks-only")
+        self.assertNotIn("redirect to :9040", r.stdout)
+
+    def test_proxychains_write(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = pathlib.Path(t) / "pc.conf"
+            r = self.run_cli("proxychains", "--write", str(out))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("socks5 127.0.0.1 9050", out.read_text())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

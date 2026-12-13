@@ -35,6 +35,24 @@ be falsifiable: every row names the mechanism and how the tool closes it, so you
 | **Pre-tunnel handshake** | The WireGuard handshake itself must leave before the tunnel exists, so a naive default-deny ruleset breaks the VPN. | The peer `Endpoint` from your config is allowed by exact IP and port — and only that. | The generated `ip daddr <endpoint> udp dport <port> accept` line, derived from your config. |
 | **Silent failure** | You believe you are protected; a rule failed to apply; nothing tells you. | `up` rolls back and exits non-zero if the ruleset or the tunnel fails. `status` reports whether the kill switch is actually installed. `check` cuts the tunnel and proves egress stops. | `omarchy-vanish status` (exit 1 when the kill switch is missing) and `omarchy-vanish check`. |
 
+
+## Tor engine: what changes
+
+Running `--engine tor` swaps the transport, not the guarantee. The kill switch still defaults to deny, but the allowed set
+is different: loopback only, with web and DNS redirected into the local daemon.
+
+| Question | Answer |
+|---|---|
+| Who sees my destinations? | Your exit relay sees the plaintext of unencrypted traffic and the destination; your ISP sees only that you speak to a Tor guard. |
+| Who logs? | Tor has no account and no provider to subpoena for your identity, but guard and exit relays keep varying amounts of data, and traffic correlation by a global observer remains a real attack on Tor specifically. |
+| What does the kill switch add over Tor alone? | Tor alone does not stop an application making a direct connection when it fails to find a proxy, and does not stop UDP. The ruleset removes both paths. |
+| What leaks in transparent mode? | Nothing TCP or DNS leaves the machine un-redirected, but the redirect happens at the packet level — a program using raw sockets or a statically linked binary that ignores the redirect still cannot leave, because only loopback is accepted. |
+| What about proxychains? | It is a library preload, not a firewall. A statically linked binary bypasses it entirely, it carries no UDP, and it inherits the application's own resolver behaviour unless `proxy_dns` is set. The generated config sets it. |
+
+Tor is not a substitute for the WireGuard mode when you need a specific exit location, and WireGuard is not a substitute
+for Tor when the threat is the provider rather than the network. Pick the one that matches your adversary — the tool will
+enforce either without leaking.
+
 ## Known limits, stated rather than implied
 
 - **WebRTC can reveal local and public addresses to a web page** regardless of tunnel or firewall, because it is the

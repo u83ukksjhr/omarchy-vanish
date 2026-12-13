@@ -88,8 +88,13 @@ def restore(run: Runner) -> str:
     return "snapshot restore failed; removed the vanish table only" if r2.returncode == 0 else "restore FAILED — inspect manually"
 
 
-def apply(ruleset: str, cfg: dict, run: Runner, *, dns_cmds: list[list[str]]) -> dict:
-    """Install the kill switch, bring the tunnel up, pin DNS. Roll back fully on any failure."""
+def apply(ruleset: str, cfg: dict | None, run: Runner, *, dns_cmds: list[list[str]],
+          start_cmds: list[list[str]] | None = None) -> dict:
+    """Install the kill switch, start the engine, pin DNS. Roll back fully on any failure.
+
+    `start_cmds` defaults to `wg-quick up <config>`; the Tor engine passes `systemctl start tor` instead, so the state
+    machine does not need to know which transport it is protecting.
+    """
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     had_snapshot = snapshot(run)
     nft_file = RUN_DIR / "vanish.nft"
@@ -100,10 +105,12 @@ def apply(ruleset: str, cfg: dict, run: Runner, *, dns_cmds: list[list[str]]) ->
         restore(run) if had_snapshot else None
         return {"ok": False, "stage": "ruleset", "error": r.stderr.strip()[:300]}
 
-    up = run(["wg-quick", "up", cfg["path"]], timeout=90)
-    if up.returncode != 0:
-        note = restore(run) if had_snapshot else "no snapshot to restore"
-        return {"ok": False, "stage": "tunnel", "error": up.stderr.strip()[:300], "rollback": note}
+    cmds = start_cmds if start_cmds is not None else ([["wg-quick", "up", cfg["path"]]] if cfg else [])
+    for cmd in cmds:
+        up = run(cmd, timeout=90)
+        if up.returncode != 0:
+            note = restore(run) if had_snapshot else "no snapshot to restore"
+            return {"ok": False, "stage": "tunnel", "error": (up.stderr or up.stdout).strip()[:300], "rollback": note}
 
     dns_errors = []
     for cmd in dns_cmds:
@@ -111,7 +118,8 @@ def apply(ruleset: str, cfg: dict, run: Runner, *, dns_cmds: list[list[str]]) ->
         if d.returncode != 0:
             dns_errors.append(f"{' '.join(cmd[:2])}: {d.stderr.strip()[:120]}")
 
-    write_state({"active": True, "interface": cfg["interface"], "config": cfg["path"],
+    write_state({"active": True, "interface": (cfg["interface"] if cfg else "tor"),
+                 "config": (cfg["path"] if cfg else "tor"),
                  "snapshot": had_snapshot, "dns_errors": dns_errors})
     return {"ok": True, "stage": "up", "dns_errors": dns_errors, "snapshot": had_snapshot}
 
