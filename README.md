@@ -1,91 +1,86 @@
 # omarchy-vanish
 
-A kill-switch tunnel for Omarchy (Arch + Hyprland): one command puts a WireGuard interface up **and** installs an
-nftables kill switch, so while the tunnel is up nothing leaves the machine except through it — no IPv4 fallback when the
-tunnel drops, no IPv6 leak, no plain DNS to your ISP.
+A kill-switch tunnel for Omarchy (Arch + Hyprland). One command installs a default-deny nftables ruleset **and** brings a
+WireGuard interface up, so while the tunnel is up nothing leaves the machine except through it. Then it tries to prove
+that this is true.
 
-`wg-quick up` gives you an interface. It does not stop the rest of the machine using the old route, does not stop IPv6,
-does not stop systemd-resolved leaking queries to a link-scoped server, and never tells you whether any of that worked.
-The kill switch is the part that protects you, and it is the part almost nobody installs.
-
-Site: **https://theatre-of-sloth.tech/omarchy/vanish/**
-
-## Install
+**Site:** https://theatre-of-sloth.tech/omarchy/vanish/ · **Threat model:** [THREAT-MODEL.md](THREAT-MODEL.md) ·
+**Design notes:** [DESIGN.md](DESIGN.md) · MIT
 
 ```sh
-git clone https://github.com/u83ukksjhr/omarchy-vanish
-cd omarchy-vanish
-sudo ./install.sh          # copies to /usr/local/bin/omarchy-vanish
+git clone https://github.com/u83ukksjhr/omarchy-vanish && cd omarchy-vanish && sudo ./install.sh
+omarchy-vanish doctor                        # tools, resolver, state
+omarchy-vanish rules --config ~/wg0.conf     # read the ruleset before you trust it
+sudo omarchy-vanish up --config ~/wg0.conf --harden-dns
+sudo omarchy-vanish check  --config ~/wg0.conf   # cut the tunnel, prove nothing escapes
 ```
 
-Requirements: `wireguard-tools`, `nftables`, `systemd-resolved` (all standard on Omarchy). No Python packages — standard
-library only, so it survives a `pacman -Syu` without a virtualenv.
+## The problem it solves
 
-## Use
+`wg-quick up` gives you an interface. It does not stop the rest of the machine using the old route when the tunnel drops,
+does not stop IPv6 taking a different path, does not stop `systemd-resolved` sending queries to a link-scoped server, and
+never tells you whether any of that is working. The kill switch is the part that protects you and the part almost nobody
+installs — and the part nobody tests afterwards.
+
+## What it protects against
+
+| Leak | Default behaviour |
+|---|---|
+| IPv4 fallback when the tunnel drops | Output chain `policy drop`; only the tunnel interface and loopback get out |
+| IPv6 taking the direct path | All IPv6 dropped (`--allow-ipv6` to tunnel it instead) |
+| DNS to your ISP | Plain DNS dropped on UDP **and** TCP 53; resolver pinned to the tunnel |
+| Hostname/query leakage on the LAN | `--harden-dns` disables LLMNR and mDNS via a resolved drop-in |
+| DHCP hostname announcement | Port 68 blocked (`--allow-dhcp` is a documented trade) |
+| NTP timing correlation | Port 123 blocked (`--allow-ntp` is a documented trade) |
+| Silent failure | `up` rolls back and exits non-zero; `status` reports a missing kill switch; `check` proves or disproves egress |
+
+Full reasoning, mechanisms and verification steps for each row: [THREAT-MODEL.md](THREAT-MODEL.md).
+
+## Commands
+
+| Command | What it does | Root |
+|---|---|---|
+| `rules --config X [--json]` | Print the ruleset and the DNS plan. No side effects. | no |
+| `up --config X [--harden-dns]` | Lock, snapshot, apply ruleset, bring tunnel up, pin DNS. Rolls back on failure. | yes |
+| `down` | Tunnel down, restore the snapshot, clear state. | yes |
+| `status [--json]` | Interface, handshake, DNS, and whether the kill switch is actually installed. Exit 1 if it is not. | no |
+| `check [--config X] [--json]` | Cut the tunnel, probe IPv4/IPv6/DNS, report a verdict, restore. | yes |
+| `doctor [--json]` | Tools present, resolver settings, LLMNR/mDNS state. | no |
+| `systemd-unit --config X [--write]` | Render (or install) a boot-persistent unit. | write: yes |
+
+Flags that change the trade: `--allow-lan` (printers/NAS), `--allow-ipv6`, `--allow-dhcp`, `--allow-ntp`, `--no-log`.
+
+## How it decides
+
+`up` never applies anything it has not shown you first, and it never applies anything it cannot undo:
+
+1. exclusive lock → 2. snapshot the live ruleset → 3. apply the generated ruleset → 4. bring the tunnel up → 5. pin DNS.
+
+Failure at 3 or 4 restores the snapshot and exits non-zero. Failure at 5 is reported while the tunnel stays up, because
+losing DNS is a degraded state and exposing traffic is not a fix for it. The ordering is asserted by tests.
+
+## Verification
 
 ```sh
-omarchy-vanish rules  --config ~/wg0.conf     # print the kill switch, read it before you trust it
-sudo omarchy-vanish up --config ~/wg0.conf    # install the kill switch, bring the tunnel up, pin DNS
-omarchy-vanish status                         # interface, handshake, DNS, is the kill switch there
-sudo omarchy-vanish check --config ~/wg0.conf  # cut the tunnel and prove nothing escapes, then restore
-sudo omarchy-vanish down                      # remove the kill switch, restore the previous ruleset
+python3 test/test_vanish.py     # 29 tests, no root, no tunnel
 ```
 
-Flags that matter:
+Covered: config parsing and validation; default deny on all three chains; tunnel-only egress; endpoint rules from the
+config (and a refusal to guess at hostnames); IPv6/LAN/DHCP/NTP flag behaviour; DNS dropped on both transports; a comment
+on every accept; determinism and digest stability; the DNS pinning plan; snapshot-before-change ordering; rollback on
+ruleset failure; rollback on tunnel failure; DNS failure surfaced without teardown; state cleared on `down`; probe verdict
+mapping; leak-verdict logic; CLI exit codes and JSON shape.
 
-- `--allow-lan` keeps your local network reachable (printers, NAS). Off by default: a LAN is a place where traffic
-  becomes visible again.
-- `--allow-ipv6` lets IPv6 through the tunnel instead of dropping it. Only correct if your provider actually carries IPv6
-  inside the tunnel; otherwise you have a leak with a friendly name.
+**Not covered, and stated rather than implied:** applying rules to a live kernel, and the tunnel carrying real traffic.
+Both need root and a provider.
 
-## What the ruleset does
+## What it is not
 
-Generated from your config, printed before it is applied, and deterministic — the same config always produces the same
-text, so a diff means a real change:
-
-- `policy drop` on **output, input and forward** — default deny, three chains.
-- Accepts only: loopback, the tunnel interface, replies to traffic that already left through the tunnel, and the
-  handshake to your peer's endpoint (IP and port parsed from `Endpoint =`).
-- Drops all IPv6 by default, with the comment naming why: an IPv6 default route is the classic leak when only IPv4 is
-  tunnelled.
-- Drops UDP **and TCP** port 53, so nothing can quietly resolve DNS outside the tunnel.
-- Every `accept` carries a comment saying why it exists. A rule you cannot justify is a rule you should not have.
-
-`up` also runs `resolvectl` to pin the tunnel's resolver and set the default route, because a pinned tunnel with a leaking
-resolver is a tunnel with a hole in it.
-
-## What it does not do
-
-- **It is not a VPN.** You supply the WireGuard config and the provider. This wraps your tunnel in a kill switch; it does
-  not create anonymity by itself.
-- **It cannot test a tunnel it did not bring up.** `check` cuts the interface and probes `1.1.1.1`; if your network has any
-  other path out that the rules do not cover, `check` will report the failure rather than hide it — which is the point.
-- **IPv6 is dropped, not tunnelled, unless you say otherwise.** That is deliberate: a broken IPv6 path is worse than none.
-- **It will not survive a reboot by itself.** The kill switch lives in the running kernel. If you want it at boot, wire
-  `omarchy-vanish up` into a systemd unit; leaving it out means a reboot gives you a normal network, which is a decision
-  worth making explicitly.
-
-## Testing
-
-14 tests, no root and no tunnel required — the ruleset is generated as text and asserted on:
-
-```sh
-python3 test/test_vanish.py
-```
-
-They cover: default-deny on all three chains, tunnel-only egress, handshake allowance parsed from the endpoint, plain DNS
-dropped on both transports, IPv6 and LAN behaviour under their flags, comment coverage on every accept, determinism, the
-DNS pinning plan, refusal when the config has no `PrivateKey`, and a status command that degrades instead of crashing when
-`wg` or `nft` are missing.
-
-What is **not** covered by tests, and is stated plainly: applying the rules to a live kernel, and the tunnel actually
-carrying traffic. Those need a real provider and root; the repository claims nothing about them.
+- Not a VPN: you supply the provider and the config. This makes your tunnel not leak; it does not make you anonymous.
+- Not persistent across reboot by default — `systemd-unit` exists so that choice is explicit.
+- Not a browser control: WebRTC can still reveal addresses to a page through the tunnel. That is a browser policy problem.
 
 ## Licence
 
-MIT. See LICENSE.
-
----
-
-Built and maintained by [Theatre of Sloth](https://theatre-of-sloth.tech) — a small studio that publishes what it learns.
-Other tools: [theatre-of-sloth.tech/omarchy/](https://theatre-of-sloth.tech/omarchy/).
+MIT. Built by [Theatre of Sloth](https://theatre-of-sloth.tech); more tools at
+[theatre-of-sloth.tech/omarchy/](https://theatre-of-sloth.tech/omarchy/).
